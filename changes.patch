@@ -1,0 +1,661 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 18a3a071..89fe2c62 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -10,41 +10,8 @@ keywords = ["audio", "plugin", "vst", "vst3"]
+ description = "A simple but modern API-agnostic audio plugin framework"
+ repository = "https://github.com/robbert-vdh/nih-plug"
+ 
+-[workspace]
+-resolver = "2"
+-members = [
+-  "nih_plug_derive",
+-  "nih_plug_egui",
+-  "nih_plug_iced",
+-  "nih_plug_vizia",
+-  "nih_plug_xtask",
+-
+-  "cargo_nih_plug",
+-  "xtask",
+-
+-  "plugins/examples/byo_gui_gl",
+-  "plugins/examples/byo_gui_softbuffer",
+-  "plugins/examples/byo_gui_wgpu",
+-  "plugins/examples/gain",
+-  "plugins/examples/gain_gui_egui",
+-  "plugins/examples/gain_gui_iced",
+-  "plugins/examples/gain_gui_vizia",
+-  "plugins/examples/midi_inverter",
+-  "plugins/examples/poly_mod_synth",
+-  "plugins/examples/sine",
+-  "plugins/examples/stft",
+-  "plugins/examples/sysex",
+-
+-  "plugins/soft_vacuum",
+-  "plugins/buffr_glitch",
+-  "plugins/crisp",
+-  "plugins/crossover",
+-  "plugins/diopser",
+-  "plugins/loudness_war_winner",
+-  "plugins/puberty_simulator",
+-  "plugins/safety_limiter",
+-  "plugins/spectral_compressor",
+-]
++# OUR PATCH: the [workspace] table is removed (this copy is vendored as a plain path
++# dependency and does not carry the workspace members).
+ 
+ [features]
+ default = ["vst3"]
+diff --git a/src/context/gui.rs b/src/context/gui.rs
+index 35d7d159..02cbe1b8 100644
+--- a/src/context/gui.rs
++++ b/src/context/gui.rs
+@@ -83,6 +83,16 @@ pub trait GuiContext: Send + Sync + 'static {
+ pub struct AsyncExecutor<P: Plugin> {
+     pub(crate) execute_background: Arc<dyn Fn(P::BackgroundTask) + Send + Sync>,
+     pub(crate) execute_gui: Arc<dyn Fn(P::BackgroundTask) + Send + Sync>,
++    /// OUR PATCH: like `execute_gui`, but holds the wrapper weakly, so a plugin WITHOUT an editor
++    /// can keep it for its whole life (the upstream closures hold the wrapper strongly: keeping
++    /// them inside the plugin would leak the instance). Returns false once the wrapper is gone or
++    /// the task queue is full.
++    pub execute_gui_weak: Arc<dyn Fn(P::BackgroundTask) -> bool + Send + Sync>,
++    /// OUR PATCH: the host-facing parameter context (what an editor gets in `Editor::spawn()`),
++    /// for a plugin without an editor: lets it change its own parameters AND tell the host
++    /// (`ParamSetter`). Call it on the main thread only (from a task run through
++    /// `execute_gui_weak`). Holds the wrapper weakly; `None` once the wrapper is gone.
++    pub host_params: Arc<dyn Fn() -> Option<Arc<dyn GuiContext>> + Send + Sync>,
+ }
+ 
+ // Can't derive this since Rust then requires `P` to also be `Clone`able
+@@ -91,6 +101,8 @@ impl<P: Plugin> Clone for AsyncExecutor<P> {
+         Self {
+             execute_background: self.execute_background.clone(),
+             execute_gui: self.execute_gui.clone(),
++            execute_gui_weak: self.execute_gui_weak.clone(),
++            host_params: self.host_params.clone(),
+         }
+     }
+ }
+diff --git a/src/context/process.rs b/src/context/process.rs
+index 66687aa5..16a7eaa1 100644
+--- a/src/context/process.rs
++++ b/src/context/process.rs
+@@ -1,7 +1,7 @@
+ //! A context passed during the process function.
+ 
+ use super::PluginApi;
+-use crate::prelude::{Plugin, PluginNoteEvent};
++use crate::prelude::{Plugin, PluginNoteEvent, ProcessMode};
+ 
+ /// Contains both context data and callbacks the plugin can use during processing. Most notably this
+ /// is how a plugin sends and receives note events, gets transport information, and accesses
+@@ -108,6 +108,12 @@ pub struct Transport {
+     pub recording: bool,
+     /// Whether the pre-roll is currently active, if the plugin API reports this information.
+     pub preroll_active: Option<bool>,
++    /// OUR PATCH: the processing mode of THIS process call. VST3: `ProcessData::processMode`.
++    /// CLAP: the mode last set through `clap_plugin_render::set()`. Unlike
++    /// `BufferConfig::process_mode` this does not depend on the host reactivating the plugin
++    /// (REAPER switches a CLAP plugin to offline rendering without a new `activate()` when the
++    /// block size does not change).
++    pub process_mode: ProcessMode,
+ 
+     /// The sample rate in Hertz. Also passed in
+     /// [`Plugin::initialize()`][crate::prelude::Plugin::initialize()], so if you need this then you
+@@ -159,6 +165,7 @@ impl Transport {
+             playing: false,
+             recording: false,
+             preroll_active: None,
++            process_mode: ProcessMode::Realtime,
+ 
+             sample_rate,
+             tempo: None,
+diff --git a/src/params/internals.rs b/src/params/internals.rs
+index 9ba92069..e113dc0c 100644
+--- a/src/params/internals.rs
++++ b/src/params/internals.rs
+@@ -74,7 +74,9 @@ impl ParamPtr {
+     param_ptr_forward!(pub unsafe fn string_to_normalized_value(&self, string: &str) -> Option<f32>);
+     param_ptr_forward!(pub unsafe fn flags(&self) -> ParamFlags);
+ 
+-    param_ptr_forward!(pub(crate) unsafe fn set_normalized_value(&self, normalized: f32) -> bool);
++    // OUR PATCH: `pub` instead of `pub(crate)`, so a plugin without an editor (no
++    // `GuiContext`) can rewrite one of its own parameters. The host is not notified.
++    param_ptr_forward!(pub unsafe fn set_normalized_value(&self, normalized: f32) -> bool);
+     param_ptr_forward!(pub(crate) unsafe fn modulate_value(&self, modulation_offset: f32) -> bool);
+     param_ptr_forward!(pub(crate) unsafe fn update_smoother(&self, sample_rate: f32, reset: bool));
+ 
+diff --git a/src/wrapper/clap/wrapper.rs b/src/wrapper/clap/wrapper.rs
+index 3b6a63ed..e8fe784f 100644
+--- a/src/wrapper/clap/wrapper.rs
++++ b/src/wrapper/clap/wrapper.rs
+@@ -72,7 +72,7 @@ use std::mem;
+ use std::num::NonZeroU32;
+ use std::os::raw::c_char;
+ use std::ptr::NonNull;
+-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+ use std::sync::{Arc, Weak};
+ use std::thread::{self, ThreadId};
+ use std::time::Duration;
+@@ -126,6 +126,10 @@ pub struct Wrapper<P: ClapPlugin> {
+     editor_scaling_factor: AtomicF32,
+ 
+     is_processing: AtomicBool,
++    /// OUR PATCH: 0 = deactivated, 1 = inside `clap_plugin::activate`, 2 = activated. CLAP only
++    /// allows `clap_host_latency::changed` inside `activate`; while activated the plugin must
++    /// request a restart instead, and while deactivated the host reads the latency on activation.
++    activation: AtomicU8,
+     /// The current IO configuration, modified through the `clap_plugin_audio_ports_config`
+     /// extension. Initialized to the plugin's first audio IO configuration.
+     current_audio_io_layout: AtomicCell<AudioIOLayout>,
+@@ -397,10 +401,13 @@ impl<P: ClapPlugin> MainThreadExecutor<Task<P>> for Wrapper<P> {
+                     //      while the plugin is activated (which is not entirely the same thing as
+                     //      is processing, but we'll treat it as the same thing). In practice just
+                     //      calling the latency changed function also seems to work just fine.
+-                    if self.is_processing.load(Ordering::SeqCst) {
+-                        unsafe_clap_call! { &*self.host_callback=>request_restart(&*self.host_callback) };
+-                    } else {
+-                        unsafe_clap_call! { host_latency=>changed(&*self.host_callback) };
++                    // OUR PATCH: follow the latency extension's rules (clap-validator checks them):
++                    // `changed` only inside `activate`, a restart request while activated, nothing
++                    // while deactivated (the host queries the latency when it activates the plugin).
++                    match self.activation.load(Ordering::SeqCst) {
++                        1 => unsafe_clap_call! { host_latency=>changed(&*self.host_callback) },
++                        2 => unsafe_clap_call! { &*self.host_callback=>request_restart(&*self.host_callback) },
++                        _ => (),
+                     }
+                 }
+                 None => nih_debug_assert_failure!("Host does not support the latency extension"),
+@@ -544,6 +551,7 @@ impl<P: ClapPlugin> Wrapper<P> {
+             editor_scaling_factor: AtomicF32::new(1.0),
+ 
+             is_processing: AtomicBool::new(false),
++            activation: AtomicU8::new(0),
+             current_audio_io_layout: AtomicCell::new(
+                 P::AUDIO_IO_LAYOUTS.first().copied().unwrap_or_default(),
+             ),
+@@ -717,6 +725,24 @@ impl<P: ClapPlugin> Wrapper<P> {
+                         nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+                     }
+                 }),
++                // OUR PATCH: weak variants for plugins without an editor (see `AsyncExecutor`)
++                execute_gui_weak: Arc::new({
++                    let wrapper = Arc::downgrade(&wrapper);
++
++                    move |task| match wrapper.upgrade() {
++                        Some(wrapper) => wrapper.schedule_gui(Task::PluginTask(task)),
++                        None => false,
++                    }
++                }),
++                host_params: Arc::new({
++                    let wrapper = Arc::downgrade(&wrapper);
++
++                    move || {
++                        wrapper.upgrade().map(|wrapper| {
++                            wrapper.make_gui_context() as Arc<dyn crate::prelude::GuiContext>
++                        })
++                    }
++                }),
+             })
+             .map(Mutex::new);
+ 
+@@ -832,6 +858,10 @@ impl<P: ClapPlugin> Wrapper<P> {
+             Some(param_ptr) => {
+                 match update_type {
+                     ClapParamUpdate::PlainValueSet(clap_plain_value) => {
++                        if !clap_plain_value.is_finite() {
++                            return false;
++                        }
++
+                         let normalized_value = clap_plain_value as f32
+                             / unsafe { param_ptr.step_count() }.unwrap_or(1) as f32;
+ 
+@@ -853,6 +883,10 @@ impl<P: ClapPlugin> Wrapper<P> {
+                         true
+                     }
+                     ClapParamUpdate::PlainValueMod(clap_plain_delta) => {
++                        if !clap_plain_delta.is_finite() {
++                            return false;
++                        }
++
+                         let normalized_delta = clap_plain_delta as f32
+                             / unsafe { param_ptr.step_count() }.unwrap_or(1) as f32;
+ 
+@@ -933,15 +967,23 @@ impl<P: ClapPlugin> Wrapper<P> {
+         let mut input_events = self.input_events.borrow_mut();
+         input_events.clear();
+ 
+-        // To achieve this, we'll always read one event ahead
+         let num_events = clap_call! { in_=>size(in_) };
+-        if num_events == 0 {
++        if resume_from_event_idx as u32 >= num_events {
+             return None;
+         }
+ 
+-        let start_idx = resume_from_event_idx as u32;
+-        let mut event: *const clap_event_header = clap_call! { in_=>get(in_, start_idx) };
+-        for next_event_idx in (start_idx + 1)..num_events {
++        for event_idx in (resume_from_event_idx as u32)..num_events {
++            let event: *const clap_event_header = clap_call! { in_=>get(in_, event_idx) };
++            if event.is_null() {
++                continue;
++            }
++
++            // Check the current event before applying it, including the first event in the
++            // buffer. A later event belongs to the next process slice.
++            if (*event).time > current_sample_idx as u32 && stop_predicate(event) {
++                return Some(((*event).time as usize, event_idx as usize));
++            }
++
+             self.handle_in_event(
+                 event,
+                 &mut input_events,
+@@ -949,26 +991,8 @@ impl<P: ClapPlugin> Wrapper<P> {
+                 current_sample_idx,
+                 total_buffer_len,
+             );
+-
+-            // Stop just before the next parameter change or transport information event at a sample
+-            // after the current sample
+-            let next_event: *const clap_event_header = clap_call! { in_=>get(in_, next_event_idx) };
+-            if (*next_event).time > current_sample_idx as u32 && stop_predicate(next_event) {
+-                return Some(((*next_event).time as usize, next_event_idx as usize));
+-            }
+-
+-            event = next_event;
+         }
+ 
+-        // Don't forget about the last event
+-        self.handle_in_event(
+-            event,
+-            &mut input_events,
+-            Some(transport_info),
+-            current_sample_idx,
+-            total_buffer_len,
+-        );
+-
+         None
+     }
+ 
+@@ -1825,6 +1849,11 @@ impl<P: ClapPlugin> Wrapper<P> {
+         // Reinitialize the plugin after loading state so it can respond to the new parameter values
+         let task_posted = self.schedule_gui(Task::ParameterValuesChanged);
+         nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
++        // OUR PATCH: tell the host too (`clap_host_params::rescan(VALUES)`), or a host that caches
++        // parameter values keeps the old ones after a state load (clap-validator
++        // state-reproducibility-*, upstream issue robbert-vdh/nih-plug#279)
++        let task_posted = self.schedule_gui(Task::RescanParamValues);
++        nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+ 
+         // TODO: Right now there's no way to know if loading the state changed the GUI's size. We
+         //       could keep track of the last known size and compare the GUI's current size against
+@@ -1892,7 +1921,13 @@ impl<P: ClapPlugin> Wrapper<P> {
+         // NOTE: This needs to be dropped after the `plugin` lock to avoid deadlocks
+         let mut init_context = wrapper.make_init_context();
+         let mut plugin = wrapper.plugin.lock();
+-        if plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context) {
++        // OUR PATCH: latency changes reported from `initialize` are allowed here (see `activation`)
++        wrapper.activation.store(1, Ordering::SeqCst);
++        let initialized = plugin.initialize(&audio_io_layout, &buffer_config, &mut init_context);
++        wrapper
++            .activation
++            .store(if initialized { 2 } else { 0 }, Ordering::SeqCst);
++        if initialized {
+             // NOTE: `Plugin::reset()` is called in `clap_plugin::start_processing()` instead of in
+             //       this function
+ 
+@@ -1915,6 +1950,7 @@ impl<P: ClapPlugin> Wrapper<P> {
+         let wrapper = &*((*plugin).plugin_data as *const Self);
+ 
+         wrapper.plugin.lock().deactivate();
++        wrapper.activation.store(0, Ordering::SeqCst);
+     }
+ 
+     unsafe extern "C" fn start_processing(plugin: *const clap_plugin) -> bool {
+@@ -2003,7 +2039,7 @@ impl<P: ClapPlugin> Wrapper<P> {
+ 
+                                         // The buffer should not be split on polyphonic modulation
+                                         // as those events will be converted to note events
+-                                        !(next_event.note_id != -1
++                                        !(next_event.note_id >= 0
+                                             && wrapper
+                                                 .poly_mod_ids_by_hash
+                                                 .contains_key(&next_event.param_id))
+@@ -2152,6 +2188,8 @@ impl<P: ClapPlugin> Wrapper<P> {
+                     .expect("Process call without prior initialization call")
+                     .sample_rate;
+                 let mut transport = Transport::new(sample_rate);
++                // OUR PATCH: expose the current render mode on every process call
++                transport.process_mode = wrapper.current_process_mode.load();
+                 if !transport_info.is_null() {
+                     let context = &*transport_info;
+ 
+@@ -3153,8 +3191,18 @@ impl<P: ClapPlugin> Wrapper<P> {
+         }
+         let length = u64::from_le_bytes(length_bytes);
+ 
+-        let mut read_buffer: Vec<u8> = Vec::with_capacity(length as usize);
+-        if !read_stream(&*stream, read_buffer.spare_capacity_mut()) {
++        // OUR PATCH: the length comes from the stream, so a corrupt state could ask for exabytes
++        // and abort the host (clap-validator state-invalid-random). Our states are small JSON.
++        const MAX_STATE_BYTES: u64 = 256 * 1024 * 1024;
++        if length > MAX_STATE_BYTES {
++            nih_debug_assert_failure!("Refusing a state of {} bytes", length);
++            return false;
++        }
++        let mut read_buffer: Vec<u8> = Vec::new();
++        if read_buffer.try_reserve_exact(length as usize).is_err() {
++            return false;
++        }
++        if !read_stream(&*stream, &mut read_buffer.spare_capacity_mut()[..length as usize]) {
+             nih_debug_assert_failure!(
+                 "Error or end of stream while reading the state buffer from the stream."
+             );
+diff --git a/src/wrapper/standalone/wrapper.rs b/src/wrapper/standalone/wrapper.rs
+index 43476cc1..20a27e80 100644
+--- a/src/wrapper/standalone/wrapper.rs
++++ b/src/wrapper/standalone/wrapper.rs
+@@ -279,6 +279,24 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
+                         nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+                     }
+                 }),
++                // OUR PATCH: weak variants for plugins without an editor (see `AsyncExecutor`)
++                execute_gui_weak: Arc::new({
++                    let wrapper = Arc::downgrade(&wrapper);
++
++                    move |task| match wrapper.upgrade() {
++                        Some(wrapper) => wrapper.schedule_gui(Task::PluginTask(task)),
++                        None => false,
++                    }
++                }),
++                host_params: Arc::new({
++                    let wrapper = Arc::downgrade(&wrapper);
++
++                    move || {
++                        wrapper.upgrade().map(|wrapper| {
++                            wrapper.make_gui_context() as Arc<dyn crate::prelude::GuiContext>
++                        })
++                    }
++                }),
+             })
+             .map(|editor| Arc::new(Mutex::new(editor)));
+ 
+diff --git a/src/wrapper/vst3/context.rs b/src/wrapper/vst3/context.rs
+index 75b5b503..8e3a86a0 100644
+--- a/src/wrapper/vst3/context.rs
++++ b/src/wrapper/vst3/context.rs
+@@ -1,7 +1,6 @@
+ use atomic_refcell::AtomicRefMut;
+ use std::cell::Cell;
+ use std::collections::VecDeque;
+-use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+ use vst3_sys::vst::IComponentHandler;
+ 
+@@ -165,10 +164,10 @@ impl<P: Vst3Plugin> GuiContext for WrapperGuiContext<P> {
+                     // the plugin is currently processing audio, the host will pass this change back
+                     // to the plugin in the audio callback. This also prevents the values from
+                     // changing in the middle of the process callback, which would be unsound.
+-                    // FIXME: So this doesn't work for REAPER, because they just silently stop
+-                    //        processing audio when you bypass the plugin. Great. We can add a time
+-                    //        based heuristic to work around this in the meantime.
+-                    if !self.inner.is_processing.load(Ordering::SeqCst) {
++                    // REAPER silently stops calling `process()` when the plugin is bypassed (and
++                    // on some setups while the transport is stopped) while keeping it in the
++                    // processing state, so this also checks when `process()` was last called.
++                    if !self.inner.is_receiving_process_calls() {
+                         self.inner.set_normalized_value_by_hash(
+                             *hash,
+                             normalized,
+diff --git a/src/wrapper/vst3/inner.rs b/src/wrapper/vst3/inner.rs
+index add0a1a1..c016b3ee 100644
+--- a/src/wrapper/vst3/inner.rs
++++ b/src/wrapper/vst3/inner.rs
+@@ -3,9 +3,9 @@ use crossbeam::atomic::AtomicCell;
+ use crossbeam::channel::{self, SendTimeoutError};
+ use parking_lot::{Mutex, RwLock};
+ use std::collections::{HashMap, HashSet, VecDeque};
+-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+ use std::sync::Arc;
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ use vst3_sys::base::{kInvalidArgument, kResultOk, tresult};
+ use vst3_sys::vst::{IComponentHandler, RestartFlags};
+ 
+@@ -24,6 +24,12 @@ use crate::wrapper::state::{self, PluginState};
+ use crate::wrapper::util::buffer_management::BufferManager;
+ use crate::wrapper::util::{hash_param_id, process_wrapper};
+ 
++/// How long the host may go without calling `process()` while processing is enabled before
++/// parameter changes are applied directly instead of through `process()`. This is well above the
++/// interval between two `process()` calls for any realistic buffer size (16384 samples at 44.1 kHz
++/// is 372 ms), so this never triggers while the host is actually processing audio.
++const PROCESS_CALL_TIMEOUT: Duration = Duration::from_millis(500);
++
+ /// The actual wrapper bits. We need this as an `Arc<T>` so we can safely use our event loop API.
+ /// Since we can't combine that with VST3's interior reference counting this just has to be moved to
+ /// its own struct.
+@@ -61,8 +67,17 @@ pub(crate) struct WrapperInner<P: Vst3Plugin> {
+     pub event_loop: AtomicRefCell<Option<OsEventLoop<Task<P>, Self>>>,
+ 
+     /// Whether the plugin is currently processing audio. In other words, the last state
+-    /// `IAudioProcessor::setActive()` has been called with.
++    /// `IAudioProcessor::setActive()` has been called with. Use [`Self::is_receiving_process_calls()`]
++    /// to decide whether a parameter change will reach the plugin through `process()`.
+     pub is_processing: AtomicBool,
++    /// The reference point for [`Self::last_process_call_ms`].
++    process_clock_origin: Instant,
++    /// When `IAudioProcessor::process()` was last called, or when processing was last enabled, in
++    /// milliseconds since [`Self::process_clock_origin`]. Some hosts keep the plugin in the
++    /// processing state but stop calling `process()`: REAPER does this when the plugin is bypassed
++    /// and, on some setups, while the transport is stopped. Parameter changes that would otherwise
++    /// wait for the next `process()` call are then lost.
++    last_process_call_ms: AtomicU64,
+     /// The current audio IO layout. Modified through `IAudioProcessor::setBusArrangements()` after
+     /// matching the proposed bus arrangement to one of the supported ones. The plugin's first audio
+     /// IO layout is chosen as the default. Because of the way VST3 works it's not possible to
+@@ -288,6 +303,8 @@ impl<P: Vst3Plugin> WrapperInner<P> {
+             event_loop: AtomicRefCell::new(None),
+ 
+             is_processing: AtomicBool::new(false),
++            process_clock_origin: Instant::now(),
++            last_process_call_ms: AtomicU64::new(0),
+             // Some hosts, like the current version of Bitwig and Ardour at the time of writing,
+             // will try using the plugin's default not yet initialized bus arrangement. Because of
+             // that, we'll always initialize this configuration even before the host requests a
+@@ -347,6 +364,24 @@ impl<P: Vst3Plugin> WrapperInner<P> {
+                         nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+                     }
+                 }),
++                // OUR PATCH: weak variants for plugins without an editor (see `AsyncExecutor`)
++                execute_gui_weak: Arc::new({
++                    let wrapper = Arc::downgrade(&wrapper);
++
++                    move |task| match wrapper.upgrade() {
++                        Some(wrapper) => wrapper.schedule_gui(Task::PluginTask(task)),
++                        None => false,
++                    }
++                }),
++                host_params: Arc::new({
++                    let wrapper = Arc::downgrade(&wrapper);
++
++                    move || {
++                        wrapper.upgrade().map(|wrapper| {
++                            wrapper.make_gui_context() as Arc<dyn crate::prelude::GuiContext>
++                        })
++                    }
++                }),
+             })
+             .map(|editor| Arc::new(Mutex::new(editor)));
+ 
+@@ -443,6 +478,10 @@ impl<P: Vst3Plugin> WrapperInner<P> {
+         normalized_value: f32,
+         sample_rate: Option<f32>,
+     ) -> tresult {
++        if !normalized_value.is_finite() {
++            return kInvalidArgument;
++        }
++
+         match self.param_by_hash.get(&hash) {
+             Some(param_ptr) => {
+                 if unsafe { param_ptr.set_normalized_value(normalized_value) } {
+@@ -480,7 +519,7 @@ impl<P: Vst3Plugin> WrapperInner<P> {
+         // Use a loop and timeouts to handle the super rare edge case when this function gets called
+         // between a process call and the host disabling the plugin
+         loop {
+-            if self.is_processing.load(Ordering::SeqCst) {
++            if self.is_receiving_process_calls() {
+                 // If the plugin is currently processing audio, then we'll perform the restore
+                 // operation at the end of the audio call. This involves sending the state to the
+                 // audio thread, having the audio thread handle the state restore at the very end of
+@@ -526,6 +565,29 @@ impl<P: Vst3Plugin> WrapperInner<P> {
+         nih_debug_assert!(task_posted, "The task queue is full, dropping task...");
+     }
+ 
++    /// Record that the host called `process()`, or that it just enabled processing. Called from the
++    /// audio thread: this does not allocate or block.
++    pub fn mark_process_call(&self) {
++        let now_ms = self.process_clock_origin.elapsed().as_millis() as u64;
++        self.last_process_call_ms.store(now_ms, Ordering::Relaxed);
++    }
++
++    /// Whether a parameter change sent by the host or the GUI will reach the plugin through the
++    /// next `process()` call. This is the case when processing is enabled and the host has called
++    /// `process()` recently. Some hosts, REAPER for instance, keep processing enabled but stop
++    /// calling `process()` (bypassed plugin, stopped transport with the audio device closed). After
++    /// [`PROCESS_CALL_TIMEOUT`] without a `process()` call, changes are applied directly instead,
++    /// as they would be when processing is disabled.
++    pub fn is_receiving_process_calls(&self) -> bool {
++        if !self.is_processing.load(Ordering::SeqCst) {
++            return false;
++        }
++
++        let now_ms = self.process_clock_origin.elapsed().as_millis() as u64;
++        let last_ms = self.last_process_call_ms.load(Ordering::Relaxed);
++        now_ms.saturating_sub(last_ms) < PROCESS_CALL_TIMEOUT.as_millis() as u64
++    }
++
+     pub fn set_latency_samples(&self, samples: u32) {
+         // Only trigger a restart if it's actually needed
+         let old_latency = self.current_latency.swap(samples, Ordering::SeqCst);
+diff --git a/src/wrapper/vst3/wrapper.rs b/src/wrapper/vst3/wrapper.rs
+index f284af54..3e4f76e2 100644
+--- a/src/wrapper/vst3/wrapper.rs
++++ b/src/wrapper/vst3/wrapper.rs
+@@ -431,15 +431,32 @@ impl<P: Vst3Plugin> IComponent for Wrapper<P> {
+             return kResultFalse;
+         }
+ 
+-        let stream_byte_size = (eof_pos - current_pos) as i32;
++        // OUR PATCH: the size comes from the host's stream, so a broken stream (negative or huge
++        // size) must fail the load instead of panicking in `Vec::with_capacity()` and aborting the
++        // host. Same cap as the CLAP wrapper's state length check.
++        // Partly ported from https://codeberg.org/RustAudio/nice-plug/commit/19cad814 (#85).
++        const MAX_STATE_BYTES: i64 = 256 * 1024 * 1024;
++        let stream_byte_size = eof_pos - current_pos;
++        if !(0..=MAX_STATE_BYTES).contains(&stream_byte_size) {
++            nih_debug_assert_failure!("Refusing a state of {} bytes", stream_byte_size);
++            return kResultFalse;
++        }
++        let stream_byte_size = stream_byte_size as i32;
+         let mut num_bytes_read = 0;
+-        let mut read_buffer: Vec<u8> = Vec::with_capacity(stream_byte_size as usize);
++        let mut read_buffer: Vec<u8> = Vec::new();
++        if read_buffer
++            .try_reserve_exact(stream_byte_size as usize)
++            .is_err()
++        {
++            nih_debug_assert_failure!("Could not allocate {} bytes for the state", stream_byte_size);
++            return kResultFalse;
++        }
+         state.read(
+             read_buffer.as_mut_ptr() as *mut c_void,
+-            read_buffer.capacity() as i32,
++            stream_byte_size,
+             &mut num_bytes_read,
+         );
+-        read_buffer.set_len(num_bytes_read as usize);
++        read_buffer.set_len((num_bytes_read.max(0) as usize).min(stream_byte_size as usize));
+ 
+         // If the size is zero, some hosts will always return `kResultFalse` even if the read was
+         // 'successful', so we can't check the return value but we can check the number of bytes
+@@ -667,8 +684,10 @@ impl<P: Vst3Plugin> IEditController for Wrapper<P> {
+ 
+     unsafe fn set_param_normalized(&self, id: u32, value: f64) -> tresult {
+         // If the plugin is currently processing audio, then this parameter change will also be sent
+-        // to the process function
+-        if self.inner.is_processing.load(Ordering::SeqCst) {
++        // to the process function. Hosts like REAPER can keep the plugin in the processing state
++        // without calling `process()`, in which case the change must be applied here or it would
++        // be lost.
++        if self.inner.is_receiving_process_calls() {
+             return kResultOk;
+         }
+ 
+@@ -870,14 +889,10 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
+             vst3_sys::vst::SymbolicSampleSizes::kSample32 as i32
+         );
+ 
+-        // This is needed when activating the plugin and when restoring state
+-        self.inner.current_buffer_config.store(Some(BufferConfig {
+-            sample_rate: setup.sample_rate as f32,
+-            min_buffer_size: None,
+-            max_buffer_size: setup.max_samples_per_block as u32,
+-            process_mode: self.inner.current_process_mode.load(),
+-        }));
+-
++        // OUR PATCH: upstream stores the buffer config BEFORE it reads `setup.process_mode`,
++        // so `BufferConfig::process_mode` in `Plugin::initialize()` is the mode of the previous
++        // `setupProcessing()` call (REAPER: "realtime" during an offline render and "offline" after
++        // it). Read the mode first.
+         let mode = match setup.process_mode {
+             n if n == ProcessModes::kRealtime as i32 => ProcessMode::Realtime,
+             n if n == ProcessModes::kPrefetch as i32 => ProcessMode::Buffered,
+@@ -889,6 +904,14 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
+         };
+         self.inner.current_process_mode.store(mode);
+ 
++        // This is needed when activating the plugin and when restoring state
++        self.inner.current_buffer_config.store(Some(BufferConfig {
++            sample_rate: setup.sample_rate as f32,
++            min_buffer_size: None,
++            max_buffer_size: setup.max_samples_per_block as u32,
++            process_mode: mode,
++        }));
++
+         // Initializing the plugin happens in `IAudioProcessor::set_active()` because the host may
+         // still change the channel layouts at this point
+ 
+@@ -901,6 +924,9 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
+         // Always reset the processing status when the plugin gets activated or deactivated
+         self.inner.last_process_status.store(ProcessStatus::Normal);
+         self.inner.is_processing.store(state, Ordering::SeqCst);
++        if state {
++            self.inner.mark_process_call();
++        }
+ 
+         // This function is also used to reset buffers on the plugin, so we should do the same
+         // thing. We don't call `reset()` in `setup_processing()` for that same reason.
+@@ -932,6 +958,7 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
+     #[allow(clippy::mut_range_bound)]
+     unsafe fn process(&self, data: *mut vst3_sys::vst::ProcessData) -> tresult {
+         check_null_ptr!(data);
++        self.inner.mark_process_call();
+ 
+         // Panic on allocations if the `assert_process_allocs` feature has been enabled, and make
+         // sure that FTZ is set up correctly
+@@ -1332,6 +1359,12 @@ impl<P: Vst3Plugin> IAudioProcessor for Wrapper<P> {
+                     // information, but the methods on [`Transport`] can reconstruct these values
+                     // from the other fields
+                     let mut transport = Transport::new(sample_rate);
++                    // OUR PATCH: expose the per-call processing mode
++                    transport.process_mode = match data.process_mode {
++                        n if n == ProcessModes::kOffline as i32 => ProcessMode::Offline,
++                        n if n == ProcessModes::kPrefetch as i32 => ProcessMode::Buffered,
++                        _ => ProcessMode::Realtime,
++                    };
+                     if !data.context.is_null() {
+                         let context = &*data.context;
+ 
