@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+title: "NIH-plug patches"
+abstract: "A patch for the NIH-plug audio plugin framework. A plugin learns that the host switched to offline rendering without being initialized again. Patches on top of robbert-vdh/nih-plug, see CREDITS.md."
+authors:
+  - name: "Talentless Studio"
+    website: "https://talentless.studio/en/"
+    city: "Almaty"
+    country: "KZ"
+repository-code: "https://github.com/Talentless-Studio/nih-plug"
+url: "https://talentless.studio/en/open-source/"
+license: ISC
+version: 0.1.0
+date-released: 2026-12-24
