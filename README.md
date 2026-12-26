@@ -4,6 +4,12 @@ A single patch for the Rust plugin framework [NIH-plug](https://github.com/robbe
 
 **Which mode is the host using right now?** A host can switch to offline rendering without reinitializing a plugin. The patch exposes the mode on the current process call. It also includes separate changes to host handles, parameter updates and state handling.
 
+## Run a real VST3 bundle through six setups
+
+[Build the macOS test host and compare the output](mode-probe.md). One component, two in-memory impulses and six calls to `setupProcessing`. On the original revision, repeating the same mode twice hid both failures. Switching from playback to offline rendering and back exposed them.
+
+[![Two wrong responses disappear after the fix. The plugin now passes the first offline block through and responds to the first playback impulse.](mode-switch.svg)](mode-probe.md)
+
 ## Three smaller changes sent upstream
 
 These are independent proposals against upstream `de421011`. The first two isolate behavior we needed downstream. The third came from testing a bundled example. Applying [changes.patch](changes.patch) does not install these three PRs.

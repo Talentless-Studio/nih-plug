@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 670" width="1280" height="670" role="img" aria-labelledby="title desc">
+  <title id="title">The limiter was one setup late</title>
+  <desc id="desc">Changed sample values out of 128. The original VST3 changed all 128 on the first offline setup and zero on the first return to realtime. The patched plugin changed zero and 128 respectively. Repeating each mode hid both failures.</desc>
+  <rect width="1280" height="670" rx="24" fill="#17152c"/>
+  <g font-family="system-ui,-apple-system,Arial,sans-serif" fill="#fff9ed">
+    <path d="M69 33l5 13 14-5-11 12 11 12-14-5-5 13-5-13-14 5 11-12-11-12 14 5z" fill="#cdfb93"/>
+    <g font-family="ui-monospace,monospace" font-size="20" font-weight="bold" letter-spacing="2">
+      <text x="104" y="61" fill="#cdfb93">TALENTLESS STUDIO</text>
+      <text x="1224" y="61" fill="#d3c8eb" text-anchor="end">SAFETY LIMITER / VST3</text>
+    </g>
+    <path d="M56 92H1224M56 567H1224" stroke="#4c466a" stroke-width="2"/>
+    <text x="54" y="172" font-size="65" font-weight="750" letter-spacing="-2.7">The limiter was one setup late</text>
+    <text x="58" y="222" font-size="27" fill="#d4cfe9">How many of the 128 sample values changed when the impulse hit?</text>
+    <g font-size="26" font-weight="600">
+      <text x="56" y="315" fill="#d4cfe9">Host</text>
+      <text x="56" y="400">Before</text>
+      <text x="56" y="509">PR #291</text>
+    </g>
+    <text x="283" y="315" text-anchor="middle" font-size="25" font-weight="550" fill="#d4cfe9">Realtime</text>
+    <rect x="203" y="340" width="160" height="92" rx="12" fill="#312d50"/>
+    <text x="283" y="402" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#fff9ed">128</text>
+    <rect x="203" y="449" width="160" height="92" rx="12" fill="#312d50"/>
+    <text x="283" y="511" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#fff9ed">128</text>
+    <text x="455" y="315" text-anchor="middle" font-size="25" font-weight="550" fill="#d4cfe9">Offline</text>
+    <rect x="375" y="340" width="160" height="92" rx="12" fill="#ffc29e"/>
+    <text x="455" y="402" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#1c1730">128</text>
+    <rect x="375" y="449" width="160" height="92" rx="12" fill="#cdfb93"/>
+    <text x="455" y="511" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#1c1730">0</text>
+    <text x="627" y="315" text-anchor="middle" font-size="25" font-weight="550" fill="#d4cfe9">Offline</text>
+    <rect x="547" y="340" width="160" height="92" rx="12" fill="#312d50"/>
+    <text x="627" y="402" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#fff9ed">0</text>
+    <rect x="547" y="449" width="160" height="92" rx="12" fill="#312d50"/>
+    <text x="627" y="511" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#fff9ed">0</text>
+    <text x="799" y="315" text-anchor="middle" font-size="25" font-weight="550" fill="#d4cfe9">Realtime</text>
+    <rect x="719" y="340" width="160" height="92" rx="12" fill="#ffc29e"/>
+    <text x="799" y="402" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#1c1730">0</text>
+    <rect x="719" y="449" width="160" height="92" rx="12" fill="#cdfb93"/>
+    <text x="799" y="511" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#1c1730">128</text>
+    <text x="971" y="315" text-anchor="middle" font-size="25" font-weight="550" fill="#d4cfe9">Realtime</text>
+    <rect x="891" y="340" width="160" height="92" rx="12" fill="#312d50"/>
+    <text x="971" y="402" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#fff9ed">128</text>
+    <rect x="891" y="449" width="160" height="92" rx="12" fill="#312d50"/>
+    <text x="971" y="511" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#fff9ed">128</text>
+    <text x="1143" y="315" text-anchor="middle" font-size="25" font-weight="550" fill="#d4cfe9">Prefetch</text>
+    <rect x="1063" y="340" width="160" height="92" rx="12" fill="#312d50"/>
+    <text x="1143" y="402" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#fff9ed">128</text>
+    <rect x="1063" y="449" width="160" height="92" rx="12" fill="#312d50"/>
+    <text x="1143" y="511" text-anchor="middle" font-size="47" font-family="ui-monospace,monospace" font-weight="bold" fill="#fff9ed">128</text>
+    <g font-size="24" font-weight="500">
+      <rect x="56" y="603" width="21" height="21" rx="4" fill="#ffc29e"/>
+      <text x="90" y="622">Mismatch</text>
+      <rect x="258" y="603" width="21" height="21" rx="4" fill="#cdfb93"/>
+      <text x="292" y="622">Corrected</text>
+      <text x="1224" y="622" text-anchor="end" fill="#d4cfe9">0 means the block passed through unchanged.</text>
+    </g>
+  </g>
+</svg>
